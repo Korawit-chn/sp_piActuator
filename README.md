@@ -128,13 +128,9 @@ it is an assumption — check the hardware.
 `device_uuid.txt` means the same thing here as on the sensor Pis: **one UUID
 per physical Pi.** It is created on first run if absent.
 
-If this Pi also runs sensors, link the two so the box has one identity in both
-tables — **before the first start**, or a second UUID has already been minted
-and registered:
-
-```
-ln -s "../PI sensor/device_uuid.txt" device_uuid.txt
-```
+If this Pi also runs sensors, there is nothing to link: every script sits in
+the same flat directory (`INSTALL.md` step 5), so they all read the same
+`device_uuid.txt` and the box has one identity in both tables.
 
 Worth knowing: a sensor is identified by `(deviceUUID, typeID, locationID)`, so
 one Pi can own several `Sensor` rows. `Actuator.deviceUUID` is `UNIQUE` on its
@@ -167,15 +163,30 @@ journalctl -u mist -f
 | `GET /api/time` | backend discovery, one per address in `networkList.txt` |
 | `POST /api/registerActuator` | once, on first contact — find-or-create by `deviceUUID` |
 | `GET /api/actuatorCommand` | every `Poll` seconds |
-| `POST /api/actuatorState` | mister: on every state change. Fan: every `Report` seconds, and straight away on a new command or the end of a run |
+| `POST /api/actuatorState` | mister: on every state change. Fan: only when it has an event to send (a command applied, a run ending, start-up, shutdown, a stall or recovery), one poll after the change so the event carries the rpm at the new duty. Either way it carries the queued `events`; an idle fan sends nothing |
 
-Nothing here reads or writes a timestamp, so unlike the sensors this does not
-need `sensor-timesync.service` and a wrong clock cannot misfire the relay.
+Nothing here schedules by the wall clock, so a wrong clock cannot misfire the
+relay. The one timestamp it writes, when the hardware switched, uses the same
+corrected clock as the sensors: the offset `device_agent.py` publishes. With
+the agent running the time is marked `SYNCED`; without it, `ESTIMATED`.
 
-`ActuatorLog` is written by the backend when a command is issued, not by the
-Pi — there is nothing to upload and no offline cache. A command missed during
-an outage is stale by the time the link is back, so there is nothing worth
-replaying either.
+The backend writes a command into `actuatorlog` (`MANUAL` or `AUTOMATION`)
+when it is issued. The Pi answers with when it actually switched: each time
+the relay or the fan duty changes, it stamps the time with its own clock
+straight after the hardware call, keeps the event in its state file
+(`mist_state.json` / `fan_state.json`), and sends it in `events` on the next
+`POST /api/actuatorState`. The backend stores each one as a `RESPONSE` row
+with `responseTo` set to the command it carried out (empty for a timer
+ending, a startup or a shutdown), and the dashboard shows "ran at" from it.
+
+That queue is the only thing kept through an outage, and it is kept because
+the times are facts that do not go stale. Commands are not: one missed during
+an outage is stale by the time the link is back, so nothing is replayed.
+
+Every command applied gets an event, even one that changes nothing (Stop on a
+mister that is already off), so a command with no `RESPONSE` is one that never
+ran. If the place has been given to another device, the backend answers 404;
+the client then drops its actuatorID, re-registers, and keeps its events.
 
 ## Automation
 

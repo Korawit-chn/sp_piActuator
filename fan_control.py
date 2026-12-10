@@ -37,11 +37,42 @@ a later OFF: if the dashboard disappears mid-run, the fan still stops. Setting d
 the one thing that is always safe to re-apply, so a stop cannot be lost the way
 a latching relay's could.
 
-State and telemetry (duty applied, pulse count, measured rpm) go to
-/api/actuatorState, the same endpoint the mister reports to. The backend sets
-Actuator.status from the state and writes an ActuatorLog row from the readings.
-It is NOT a heartbeat - the device agent reports whether this Pi is alive, once
-per box.
+REPORTS ONLY WHEN SOMETHING HAPPENED
+
+The fan reports to /api/actuatorState, the same endpoint the mister uses, and
+only when it has a RESPONSE to send. An idle fan sends nothing. It is NOT a
+heartbeat - the device agent reports whether this Pi is alive, once per box.
+
+It used to report every 15 s whatever happened, and each report became a
+SYSTEM row in actuatorlog: thousands of rows a day per fan, idle or not, of
+which only the newest was ever read. The reading now rides on the RESPONSE
+row instead, so the log is commands and responses only.
+
+WHEN THE DUTY ACTUALLY CHANGED
+
+Every duty this file sets in serve mode - a command, a run ending, the 0 at
+startup, the 0 on the way out - is stamped with the Pi's corrected clock the
+moment it is applied and queued in fan_state.json. See pi_common/responses.py.
+
+It is NOT sent at once. The next cycle's tach measurement starts after the
+change, so it is the speed at the new duty, and that reading (rpm and pulse
+count) is attached to the event before it goes up as a RESPONSE row. Sending
+it at once would carry the rpm from before the change, as the old 15 s report
+did. The event keeps the time it was stamped, so the wait (one poll) does not
+move it in the log. An event superseded before it got a reading - two changes
+in one cycle - goes up with no reading rather than the next duty's.
+
+STALL
+
+A fan with duty above 0 whose tach counts nothing for STALL_WINDOWS cycles in a
+row is stalled: blocked, unplugged, or dead. That is reported as a RESPONSE of
+its own (cause STALL, rpm 0), the one row a fan writes without anything having
+been asked of it, so the dashboard stops showing the last good speed. When it
+turns again a RECOVERED response follows with the real rpm. A new duty starts
+the count again, so a spin-up is never mistaken for a stall.
+
+Bench mode records none of this: it never talks to the backend and does not
+load the state file.
 
 Requires pigpio and its daemon:  sudo apt install pigpio && sudo pigpiod
 
@@ -66,16 +97,16 @@ is idempotent, and the tach says what actually happened, so there is no drift to
 track and nothing to converge on restart: startup drives the pin to 0 and that
 is the truth.
 
-fan_state.json exists anyway, and holds ONE thing - the actionID last applied.
-That is dedupe, not believed state. Without it, anything that clears the
+fan_state.json exists anyway, and holds the actionID last applied plus the
+queued RESPONSE events. The actionID is dedupe, not believed state. Without it, anything that clears the
 in-memory copy - a restart, or a reconnect that re-registers - makes the
 still-current command look new, re-applies it and RE-ARMS the run timer. On a
 flaky link that pushes the deadline out on every blip, and a fan asked for ten
 seconds never stops.
 
 It is deliberately not used to resume a run. Startup is always duty 0, so an
-interrupted run is abandoned rather than silently restarted; the Pi reports 0
-on its next status post, so the dashboard shows a stopped fan instead of
+interrupted run is abandoned rather than silently restarted; the Pi's STARTUP
+response says duty 0, so the dashboard shows a stopped fan instead of
 claiming one that is not running.
 """
 
@@ -93,6 +124,7 @@ import requests
 from pi_common.config import load_config_data, to_number
 from pi_common.discovery import find_backend
 from pi_common.identity import get_device_uuid
+from pi_common import responses
 
 # Anchored to this folder, not the cwd, so launching from somewhere else cannot
 # quietly create a second identity.
@@ -127,8 +159,12 @@ DEFAULT_ON_DUTY = 100
 DEFAULT_MAX_RUN_SECONDS = 3600
 
 DEFAULT_POLL_SECONDS = 5
-DEFAULT_REPORT_SECONDS = 15
 DEFAULT_RPM_WINDOW = 1.0
+
+# Cycles in a row with duty above 0 and no tach pulses before the fan counts as
+# stalled. Two, not one: a single empty window can be a fan still spinning up
+# from rest. At the default Poll that is about 12 s.
+STALL_WINDOWS = 2
 
 stop_event = threading.Event()
 
@@ -145,7 +181,9 @@ def handle_stop(signum, frame):
 # The last actionID this Pi actually applied. In memory it would be lost by
 # every restart and every re-registration; on disk it survives both, which is
 # the whole point - see WHY NO BELIEVED-STATE FILE.
-STATE = {"lastActionID": None}
+#
+# events: duty changes the backend has not acknowledged yet, oldest first.
+STATE = {"lastActionID": None, "events": []}
 
 
 def load_state():
@@ -159,9 +197,13 @@ def load_state():
         data = json.loads(STATE_FILE.read_text())
     except (OSError, ValueError):
         STATE["lastActionID"] = None
+        STATE["events"] = []
         return
 
     STATE["lastActionID"] = data.get("lastActionID")
+    # A state file from before events existed simply has none queued.
+    events = data.get("events")
+    STATE["events"] = events if isinstance(events, list) else []
 
 
 def save_state():
@@ -210,8 +252,9 @@ def read_config():
         "pulsesPerRev": to_number(data.get("PulsesPerRev"), DEFAULT_PULSES_PER_REV),
         "onDutyPercent": to_number(data.get("OnDuty"), DEFAULT_ON_DUTY),
         "maxRunSeconds": to_number(data.get("MaxRun"), DEFAULT_MAX_RUN_SECONDS),
+        # A `Report:` line from an older config is ignored: there is no
+        # periodic report any more (see the header).
         "pollSeconds": to_number(data.get("Poll"), DEFAULT_POLL_SECONDS),
-        "reportSeconds": to_number(data.get("Report"), DEFAULT_REPORT_SECONDS),
         "rpmWindowSeconds": to_number(data.get("RpmWindow"), DEFAULT_RPM_WINDOW),
     }
 
@@ -240,6 +283,9 @@ class Fan:
         self.pi.set_pull_up_down(self.tach_pin, pigpio.PUD_UP)
 
         self._pulses = 0
+        # Pulses counted in the last complete measure_rpm() window - the count
+        # that goes with the rpm it returned.
+        self.window_pulses = None
         self._lock = threading.Lock()
         self.pi.callback(self.tach_pin, pigpio.FALLING_EDGE, self._on_pulse)
 
@@ -255,10 +301,6 @@ class Fan:
         # pigpio takes duty in millionths.
         self.pi.hardware_PWM(self.pwm_pin, self.freq_hz, int(duty * 10000))
         return duty
-
-    def pulse_count(self):
-        with self._lock:
-            return self._pulses
 
     def measure_rpm(self, window_seconds):
         """Zero the tach counter, wait, convert pulses to rpm.
@@ -277,6 +319,7 @@ class Fan:
         with self._lock:
             count = self._pulses
 
+        self.window_pulses = count
         return (count / self.pulses_per_rev) * (60.0 / window_seconds)
 
     def close(self):
@@ -345,7 +388,11 @@ def register(session, config):
 
 
 def fetch_command(session):
-    """Latest command as (actionID, action, duty, duration_seconds).
+    """Latest command as (actionID, action, duty, duration_seconds), or None
+    when the backend has no place for this actuator any more (404: swapped
+    out, or a rebuilt database). Then the ID is dropped so the next cycle
+    registers again - reading the error body as a command would give an
+    actionID of None, which looks like a new command.
 
     pwmDutyPercent comes back as a STRING - mysql2 returns DECIMAL that way -
     so it is cast once here rather than at every use. durationSeconds is a
@@ -357,6 +404,12 @@ def fetch_command(session):
         params={"actuatorID": LINK["actuatorID"]},
         timeout=REQUEST_TIMEOUT,
     )
+
+    if r.status_code == 404:
+        print(f"[fan] backend has no actuator {LINK['actuatorID']} - re-registering")
+        LINK["actuatorID"] = None
+        return None
+
     r.raise_for_status()
     data = r.json()
 
@@ -385,21 +438,91 @@ def fetch_command(session):
     return data.get("actionID"), data.get("action"), duty, duration
 
 
-def report(session, duty, pulses, rpm):
-    """State plus telemetry. The backend sets Actuator.status from state and
-    writes one ActuatorLog row from the readings; liveness is the agent's job.
-    Same endpoint as the mister - a fan is ON whenever it has any duty."""
-    session.post(
+def ready_events():
+    """The queued events that have their reading, oldest first.
+
+    Only a prefix: events are sent in order, and the ones still waiting for a
+    reading are always the newest (attach_reading fills every older one)."""
+    ready = 0
+    for event in STATE["events"]:
+        if "rpm" not in event:
+            break
+        ready += 1
+    return responses.batch(STATE["events"][:ready])
+
+
+def report(session, duty, timeout=REQUEST_TIMEOUT):
+    """Send the events that are ready, with the current state. Nothing to send
+    means no request at all - this is not a heartbeat, the agent is.
+
+    The backend sets the actuator's status from state and writes a RESPONSE row
+    per event, reading included. Same endpoint as the mister - a fan is ON
+    whenever it has any duty.
+
+    Events leave the queue only on a 200 (see responses.settle). A 404 drops
+    the actuatorID so the next cycle registers again; the events wait."""
+    sending = ready_events()
+
+    if not sending:
+        return
+
+    r = session.post(
         f"{LINK['base_url']}/api/actuatorState",
         json={
             "actuatorID": LINK["actuatorID"],
             "state": "ON" if duty > 0 else "OFF",
             "pwmDutyPercent": duty,
-            "pulseCount": pulses,
-            "rpm": None if rpm is None else round(rpm),
+            "events": sending,
         },
-        timeout=REQUEST_TIMEOUT,
+        timeout=timeout,
     )
+
+    if responses.settle(STATE["events"], len(sending), r.status_code, "fan"):
+        print(f"[fan] backend has no actuator {LINK['actuatorID']} - re-registering")
+        LINK["actuatorID"] = None
+
+    save_state()
+
+
+def record(state_duty, cause, action_id=None, reading=None):
+    """Queue a RESPONSE for a duty that was JUST applied, and persist it.
+
+    `reading` is (rpm, pulseCount) when it is already known - a stall is
+    noticed BY a reading. Otherwise the event waits for the next measurement;
+    see attach_reading."""
+    event = responses.stamp("ON" if state_duty > 0 else "OFF", cause, action_id,
+                            duty=state_duty)
+
+    if reading is not None:
+        rpm, pulses = reading
+        event["rpm"] = None if rpm is None else round(rpm)
+        event["pulseCount"] = pulses
+
+    responses.enqueue(STATE["events"], event, "fan")
+    save_state()
+
+
+def attach_reading(rpm, pulses):
+    """Give the events waiting for a reading the one just measured.
+
+    Only the newest gets it: the measurement started after every waiting event
+    was stamped, so it is the speed at the newest duty. Older ones were
+    superseded before they could be measured and go up with no reading, rather
+    than with a speed that belongs to a different duty. attach_reading(None,
+    None) closes them all with no reading, for when none is coming (shutdown,
+    or events left over from the last run)."""
+    waiting = [e for e in STATE["events"] if "rpm" not in e]
+
+    if not waiting:
+        return
+
+    for event in waiting[:-1]:
+        event["rpm"] = None
+        event["pulseCount"] = None
+
+    waiting[-1]["rpm"] = None if rpm is None else round(rpm)
+    waiting[-1]["pulseCount"] = pulses
+    save_state()
 
 
 def duty_for(action, duty, on_duty):
@@ -484,17 +607,30 @@ def serve():
           f"poll {config['pollSeconds']}s, max run {config['maxRunSeconds']}s")
 
     fan = Fan(config)
+    # Fan() has just set duty 0. pigpiod keeps a PWM running after a crashed
+    # process, so that 0 may well have stopped a spinning fan: it is a real
+    # change and is recorded like one.
+    started = responses.stamp("OFF", "STARTUP", duty=0.0)
     session = requests.Session()
 
     # Fan() has already set duty 0, so the hardware is known-off here whatever
-    # happened last time. What is restored is only the applied actionID, which
-    # is what stops the command still sitting on the dashboard from being
-    # re-applied and spinning the fan straight back up.
+    # happened last time. What is restored is the applied actionID, which is
+    # what stops the command still sitting on the dashboard from being
+    # re-applied and spinning the fan straight back up - and any events the
+    # last run could not deliver.
     load_state()
+    # Events the last run queued but never measured: the fan they describe was
+    # stopped by Fan() above, so no reading for them is coming.
+    attach_reading(None, None)
+    responses.enqueue(STATE["events"], started, "fan")
+    save_state()
 
     applied_duty = 0.0
-    last_report = 0.0
     off_at = None
+
+    # Stall detection - see STALL in the header.
+    still_windows = 0
+    stalled = False
 
     try:
         while not stop_event.is_set():
@@ -503,19 +639,39 @@ def serve():
             # knowing what the fan is doing.
             rpm = fan.measure_rpm(config["rpmWindowSeconds"])
 
-            if stop_event.is_set():
+            if stop_event.is_set() or rpm is None:
                 break
+
+            pulses = fan.window_pulses
+
+            # Every event still waiting was stamped before this window began,
+            # so this is the speed its duty produced.
+            attach_reading(rpm, pulses)
+
+            if applied_duty > 0 and pulses == 0:
+                still_windows += 1
+            else:
+                still_windows = 0
+
+            if not stalled and still_windows >= STALL_WINDOWS:
+                stalled = True
+                record(applied_duty, "STALL", reading=(rpm, pulses))
+                print(f"[fan] STALL - duty {applied_duty:.0f}% but the tach "
+                      f"counted nothing for {still_windows} windows")
+            elif stalled and pulses > 0:
+                stalled = False
+                record(applied_duty, "RECOVERED", reading=(rpm, pulses))
+                print(f"[fan] turning again - {rpm:.0f} rpm")
 
             # Before the network, always. The run has to end on time whether or
             # not the dashboard is reachable - that is the entire reason the
             # deadline is kept here instead of the backend sending a later OFF.
             if off_at is not None and time.monotonic() >= off_at:
                 applied_duty = fan.set_duty(0)
+                record(applied_duty, "TIMER")
                 off_at = None
+                still_windows, stalled = 0, False
                 print("[fan] run finished - duty 0%")
-                # Report it now rather than at the next reportSeconds boundary,
-                # so the panel stops showing a speed the fan is no longer at.
-                last_report = 0.0
 
             try:
                 if ensure_backend(session) is None:
@@ -527,7 +683,13 @@ def serve():
                     LINK["actuatorID"] = register(session, config)
                     print("[fan] registered actuatorID:", LINK["actuatorID"])
 
-                action_id, action, duty, duration = fetch_command(session)
+                command = fetch_command(session)
+
+                if command is None:
+                    stop_event.wait(config["pollSeconds"])
+                    continue
+
+                action_id, action, duty, duration = command
 
                 # Applied once per command, like the mister: re-applying a
                 # level-based duty is harmless, but tracking the id keeps the
@@ -544,8 +706,11 @@ def serve():
                     applied_duty = fan.set_duty(
                         duty_for(action, duty, config["onDutyPercent"])
                     )
+                    record(applied_duty, "COMMAND", action_id)
                     off_at = run_until(applied_duty, duration,
                                        config["maxRunSeconds"])
+                    # A new duty, so a new spin-up: count from zero.
+                    still_windows, stalled = 0, False
 
                     # An untimed run and a stop both leave off_at None, so say
                     # which this is. "duty 60%" with nothing after it would
@@ -559,17 +724,10 @@ def serve():
                         for_text = ""
                     print(f"[fan] {action} -> duty {applied_duty:.0f}%{for_text}")
 
-                    # Report the new state now, not at the next reportSeconds
-                    # boundary. This report is what overwrites the dashboard's
-                    # optimistic status, so a late one leaves it showing intent
-                    # for up to a whole report interval.
-                    last_report = 0.0
-
-                now = time.monotonic()
-
-                if now - last_report >= config["reportSeconds"]:
-                    report(session, applied_duty, fan.pulse_count(), rpm)
-                    last_report = now
+                # Whatever has its reading goes up now; an event stamped this
+                # cycle waits one cycle for its rpm (see the header). With
+                # nothing ready this sends nothing.
+                report(session, applied_duty)
 
             except requests.RequestException as e:
                 # Network trouble only. Anything else is a real bug: let it
@@ -583,6 +741,19 @@ def serve():
         # Always leave the fan stopped. A crash-restart loop ends with it off
         # rather than spinning unattended.
         fan.close()
+        # No more measurements: anything still waiting goes up without one,
+        # and so does the shutdown itself.
+        attach_reading(None, None)
+        record(0.0, "SHUTDOWN", reading=(None, None))
+
+        # One quick try to deliver it. If it fails the event is on disk and
+        # goes up with the first report after the next start.
+        if LINK["base_url"] is not None and LINK["actuatorID"] is not None:
+            try:
+                report(session, 0.0, timeout=2)
+            except Exception as e:
+                print("[fan] shutdown report failed:", e)
+
         print("[fan] stopped")
 
 

@@ -44,9 +44,8 @@ MaxRun: 3600
 # How often to ask the backend what to do.
 Poll: 5
 
-# How often to push duty/pulses/rpm back. Every poll would be a lot of rows in
-# ActuatorLog for a value that changes slowly.
-Report: 15
+# There is no Report setting any more. The fan reports only when something
+# happened (a command, a run ending, a stall), with the rpm measured after it.
 
 # How long the tach is counted for, per measurement. Longer is more accurate
 # and makes the loop less responsive; it is spent inside every poll cycle.

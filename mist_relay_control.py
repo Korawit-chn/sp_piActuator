@@ -12,8 +12,19 @@ file used to carry its own config parser, its own UUID reader and a third
 implementation of backend discovery, all of which could drift from the sensors'
 while every docstring claimed they matched.
 
-What it deliberately does NOT have, because a command is not data: no offline
-cache, no clock sync, no tick scheduler, no background thread.
+What it deliberately does NOT have, because a command is not data: no clock
+sync of its own, no tick scheduler, no background thread.
+
+WHEN IT ACTUALLY SWITCHED
+    Every change of the relay is stamped with the Pi's corrected clock the
+    moment the pulse has been sent, queued in mist_state.json, and sent with
+    the next state report, where it becomes a RESPONSE row in the log. See
+    pi_common/responses.py. That covers changes no command asked for too: the
+    timer ending a run, the forced OFF at startup, the OFF on shutdown, and
+    bench runs.
+
+    "Exact" has a hardware limit here: the board has no readback, so the time
+    is when the Pi finished sending the pulse, not proof the mister started.
 
 Every trigger is still sent by launching mist_trigger.py as a separate
 process. A fresh process start-to-exit is what reliably produces one trigger
@@ -79,6 +90,7 @@ from pi_common.config import load_config_data, to_number
 from pi_common.discovery import find_backend as _find_backend
 from pi_common.discovery import resolve_network_list
 from pi_common.identity import get_device_uuid
+from pi_common import responses
 
 # Anchored to this folder, not the cwd, so launching from somewhere else
 # cannot quietly create a second identity or a second state file.
@@ -88,7 +100,7 @@ TRIGGER = BASE_DIR / "mist_trigger.py"
 STATE_FILE = BASE_DIR / "mist_state.json"
 CONFIG_FILE = Path(os.environ.get("MIST_CONFIG", BASE_DIR / "config.txt"))
 # One networkList.txt per Pi, in the same flat directory as this script. The
-# sensor clients read the same file - the repo's "PI sensor" / "Pi Actuator"
+# sensor clients read the same file - the repo's pi/sensor / pi/actuator
 # split does not survive deployment. $MIST_NETWORK_LIST overrides it.
 NETWORK_LIST = resolve_network_list(
     BASE_DIR / "networkList.txt", env_var="MIST_NETWORK_LIST"
@@ -124,7 +136,10 @@ GPIO_PIN = DEFAULT_GPIO
 # makes polling a level endpoint safe: a command is applied once and never
 # re-applied, so our own auto-off is not undone on the next cycle by the stale
 # ON still sitting at the top of the log.
-STATE = {"believed": "OFF", "lastActionID": None}
+#
+# events: relay changes the backend has not acknowledged yet, oldest first.
+# On disk so a restart or an outage does not lose when the relay switched.
+STATE = {"believed": "OFF", "lastActionID": None, "events": []}
 
 # Held at module level purely so the shutdown handler can file a last report.
 LINK = {"base_url": None, "actuatorID": None}
@@ -157,12 +172,16 @@ def load_state() -> None:
         # and why this prints rather than failing quietly.
         STATE["believed"] = "OFF"
         STATE["lastActionID"] = None
+        STATE["events"] = []
         print(f"[mist] no usable {STATE_FILE.name} - assuming the relay is OFF, "
               f"check the hardware")
         return
 
     STATE["believed"] = data.get("believed") if data.get("believed") in ("ON", "OFF") else "OFF"
     STATE["lastActionID"] = data.get("lastActionID")
+    # A state file from before events existed simply has none queued.
+    events = data.get("events")
+    STATE["events"] = events if isinstance(events, list) else []
 
 
 def save_state() -> None:
@@ -173,9 +192,13 @@ def save_state() -> None:
     os.replace(tmp, STATE_FILE)
 
 
-def set_state(target: str) -> bool:
+def set_state(target: str, cause: str, action_id=None) -> bool:
     """Drive the board to `target`, firing at most once. Returns True if it
     actually pulsed.
+
+    The moment is stamped straight after fire() returns - that is the time
+    the change happened - and queued with the new belief in one save, so the
+    file never holds one without the other.
 
     Persisting happens BEFORE the caller reports anything: report first and
     crash, and the dashboard would claim ON while the file says OFF.
@@ -184,10 +207,28 @@ def set_state(target: str) -> bool:
         return False
 
     fire()
+    event = responses.stamp(target, cause, action_id)
+
     STATE["believed"] = target
+    responses.enqueue(STATE["events"], event, "mist")
     save_state()
-    print(f"[mist] relay -> {target}")
+    print(f"[mist] relay -> {target} ({cause}, {event['timeConfidence']} "
+          f"{event['executedAt']})")
     return True
+
+
+def acknowledge(target: str, action_id) -> None:
+    """Answer a command that found the relay already at `target`.
+
+    Nothing is pulsed, but the command WAS carried out, and it gets a RESPONSE
+    like any other. That is what lets the dashboard read "no RESPONSE" as
+    "this command never ran" (superseded before the Pi polled) rather than
+    also meaning "it ran, but nothing needed switching". The time is when the
+    Pi applied it; the relay's real switch is the earlier RESPONSE.
+    """
+    responses.enqueue(STATE["events"], responses.stamp(target, "COMMAND", action_id), "mist")
+    save_state()
+    print(f"[mist] already {target} - command {action_id} acknowledged")
 
 
 def run_for(seconds: float) -> None:
@@ -199,12 +240,12 @@ def run_for(seconds: float) -> None:
     without it a Ctrl-C during the wait would skip the stop and leave the board
     looping with nothing tracking it.
     """
-    set_state("ON")
+    set_state("ON", "BENCH")
     print(f"started — running for {seconds:.0f}s")
     try:
         time.sleep(seconds)
     finally:
-        set_state("OFF")
+        set_state("OFF", "BENCH")
         print("stopped")
 
 
@@ -220,7 +261,7 @@ def switch(target: str) -> None:
     and serve mode does not inherit a stale belief, which is the same reason
     run_for() does.
     """
-    if not set_state(target):
+    if not set_state(target, "BENCH"):
         print(f"[mist] already {target} - nothing to do")
 
     if target == "ON":
@@ -345,22 +386,43 @@ def register(base_url, config):
     return r.json().get("actuatorID")
 
 
-def report():
-    """Tell the backend what the hardware is actually doing.
+def report() -> bool:
+    """Tell the backend what the hardware is doing, plus the queued moments it
+    changed. Returns True when there is no point sending it again.
 
-    State only. It is NOT a heartbeat any more - it used to be called every
-    60 s purely to stamp lastHeartbeat, and liveness now belongs to the device
-    agent, which runs once per Pi and reports for the whole box. So this fires
-    on a state change and nowhere else, and an idle relay writes nothing.
+    It is NOT a heartbeat - liveness belongs to the device agent, which runs
+    once per Pi and reports for the whole box. So this runs on a state change,
+    or while events are still queued, and an idle relay writes nothing.
+
+    A 404 means the backend has no place for this actuatorID (swapped out, or
+    a rebuilt database): the ID is dropped, the next cycle registers again,
+    and the events stay queued until then.
     """
     if LINK["base_url"] is None or LINK["actuatorID"] is None:
-        return
+        return False
 
-    requests.post(
+    sending = responses.batch(STATE["events"])
+
+    r = requests.post(
         f"{LINK['base_url']}/api/actuatorState",
-        json={"actuatorID": LINK["actuatorID"], "state": STATE["believed"]},
+        json={
+            "actuatorID": LINK["actuatorID"],
+            "state": STATE["believed"],
+            "events": sending,
+        },
         timeout=5,
     )
+
+    if responses.settle(STATE["events"], len(sending), r.status_code, "mist"):
+        print(f"[mist] backend has no actuator {LINK['actuatorID']} - re-registering")
+        LINK["actuatorID"] = None
+
+    save_state()
+
+    # Done unless it is worth sending again: a 5xx may pass, and after a 404
+    # the state goes up again once the actuator has registered. Another 4xx
+    # would only be refused again every poll.
+    return r.status_code < 500 and r.status_code != 404
 
 
 # ---------------------------------------------------------------------------
@@ -371,8 +433,11 @@ def apply_command(cmd, max_run, off_at):
     """Act on a command we have not seen before. Returns the new off_at."""
     action = cmd.get("action")
 
+    action_id = cmd.get("actionID")
+
     if action == "ON":
-        set_state("ON")
+        if not set_state("ON", "COMMAND", action_id):
+            acknowledge("ON", action_id)
 
         # No duration means no end time - the run lasts until an OFF arrives.
         # See RUNS WITH NO DEADLINE at the top: this is the form that does NOT
@@ -395,7 +460,8 @@ def apply_command(cmd, max_run, off_at):
         return time.monotonic() + min(seconds, max_run)
 
     if action == "OFF":
-        set_state("OFF")
+        if not set_state("OFF", "COMMAND", action_id):
+            acknowledge("OFF", action_id)
         return None
 
     # SET_SPEED belongs to the fan. Return off_at unchanged rather than None -
@@ -410,7 +476,7 @@ def _shutdown(signum, frame):
     print(f"[mist] signal {signum} - stopping")
 
     try:
-        set_state("OFF")
+        set_state("OFF", "SHUTDOWN")
         report()
     except Exception as e:
         print("[mist] shutdown report failed:", e)
@@ -431,7 +497,7 @@ def serve():
     # anything else - this is what makes Restart=always safe.
     if STATE["believed"] == "ON":
         print("[mist] state file says ON after a restart - forcing OFF")
-        set_state("OFF")
+        set_state("OFF", "STARTUP")
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
@@ -447,7 +513,7 @@ def serve():
         # the backend is reachable.
         if off_at is not None and time.monotonic() >= off_at:
             print("[mist] run finished")
-            set_state("OFF")
+            set_state("OFF", "TIMER")
             off_at = None
             report_pending = True
 
@@ -467,11 +533,22 @@ def serve():
                 LINK["actuatorID"] = register(LINK["base_url"], config)
                 print("[mist] registered actuatorID:", LINK["actuatorID"])
 
-            cmd = requests.get(
+            r = requests.get(
                 f"{LINK['base_url']}/api/actuatorCommand",
                 params={"actuatorID": LINK["actuatorID"]},
                 timeout=5,
-            ).json()
+            )
+
+            # No place for this actuator any more: register again rather
+            # than reading the error body as a command. Its actionID would be
+            # None, which would look like a new command.
+            if r.status_code == 404:
+                print(f"[mist] backend has no actuator {LINK['actuatorID']} - re-registering")
+                LINK["actuatorID"] = None
+                time.sleep(poll)
+                continue
+
+            cmd = r.json()
 
             if cmd.get("actionID") != STATE["lastActionID"]:
                 STATE["lastActionID"] = cmd.get("actionID")
@@ -479,13 +556,13 @@ def serve():
                 save_state()
                 report_pending = True
 
-            # ON STATE CHANGE ONLY. This used to fire every 60 s as well, purely
-            # to stamp a heartbeat - the device agent reports liveness now, so
-            # a relay sitting idle writes nothing. Retried on the next poll if
-            # the network is down, which is why it is a flag and not a call.
-            if report_pending:
-                report()
-                report_pending = False
+            # ON STATE CHANGE, or while events are queued. A relay sitting idle
+            # writes nothing - the device agent reports liveness. Retried on the
+            # next poll until the backend takes it, which is why it is a flag
+            # and a queue and not a single call.
+            if report_pending or STATE["events"]:
+                if report():
+                    report_pending = False
 
         except requests.RequestException as e:
             # Network trouble only. Anything else is a real bug: let it crash
